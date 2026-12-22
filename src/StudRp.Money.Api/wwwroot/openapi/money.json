@@ -1,0 +1,1221 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "STUD'RP MONEY — Paiements",
+    "version": "1.0.0-draft",
+    "summary": "Paiements en ligne via SumUp, partage association / STUD'RP.",
+    "description": "**Service maître** des paiements. Seul service qui parle à SumUp\n([API REST SumUp](https://developer.sumup.com/rest-api/)). Pas de front.\n\n- Appelé par : STUD (cotisation, rechargement en ligne). Le TPE n'est pas géré par MONEY.\n- Appelle : ADMIN (`GET /v1/internal/associations/{association}/bank-settings`).\n- Événements émis : `payment.succeeded`, `payment.failed`, `payment.refunded`.\n- Événements reçus : `association.*`.\n\n**Partage** : chaque paiement réussi porte un `split`.\n`platformAmountCents = floor(amountCents × commissionRate)`,\n`associationAmountCents = amountCents − platformAmountCents`.\nLe taux vient d'ADMIN, jamais codé en dur. Si SumUp ne permet pas deux paiements\ndistincts, l'argent arrive chez l'association et le `split` sert au suivi\nde la commission (point à valider, voir le document de stratégie).\n\nAucun numéro de carte ne transite par STUD'RP : SumUp gère la saisie.\n"
+  },
+  "servers": [
+    {
+      "url": "https://api.studrp.example/api/money",
+      "description": "Via la gateway"
+    },
+    {
+      "url": "http://localhost:3005",
+      "description": "Développement local"
+    }
+  ],
+  "security": [
+    {
+      "serviceToken": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Paiements",
+      "description": "Création, suivi et remboursement des paiements."
+    },
+    {
+      "name": "Fournisseur",
+      "description": "Notifications entrantes de SumUp."
+    },
+    {
+      "name": "Webhooks",
+      "description": "Réception des événements poussés par la gateway."
+    },
+    {
+      "name": "Santé"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Santé"
+        ],
+        "operationId": "getMoneyHealth",
+        "summary": "État du service",
+        "description": "Utilisé par `GET /api/health` de la gateway. Indique aussi si SumUp répond.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Service opérationnel.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "status": "UP",
+                  "service": "money",
+                  "version": "1.0.0"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/associations/{association}/payments": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Association"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Paiements"
+        ],
+        "operationId": "listPayments",
+        "summary": "Lister les paiements",
+        "description": "Pour les rapprochements et la démo. Rôles `SERVICE`, `BUREAU`, `STUDRP_ADMIN`.",
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/PaymentStatus"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/PaymentPurpose"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "$ref": "#/components/parameters/Page"
+          },
+          {
+            "$ref": "#/components/parameters/PageSize"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page de paiements.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentPage"
+                },
+                "example": {
+                  "data": [
+                    {
+                      "paymentId": "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c",
+                      "purpose": "MEMBERSHIP",
+                      "method": "ONLINE",
+                      "status": "SUCCEEDED",
+                      "amountCents": 1100,
+                      "split": {
+                        "commissionRate": 0.045,
+                        "associationAmountCents": 1051,
+                        "platformAmountCents": 49
+                      },
+                      "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                      "reference": {
+                        "kind": "MEMBERSHIP",
+                        "id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+                      },
+                      "providerTransactionId": "TX-SUMUP-8841",
+                      "createdAt": "2026-09-15T08:28:00Z",
+                      "completedAt": "2026-09-15T08:30:00Z"
+                    }
+                  ],
+                  "pagination": {
+                    "page": 1,
+                    "pageSize": 20,
+                    "totalItems": 1,
+                    "totalPages": 1
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Paiements"
+        ],
+        "operationId": "createPayment",
+        "summary": "Créer un paiement",
+        "description": "`method: ONLINE` (STUD) → crée un checkout SumUp et renvoie `checkoutUrl` où rediriger l'étudiant.\nLe paiement par TPE (`CARD_TERMINAL`) n'est pas géré par MONEY.\n\nLe paiement démarre en `PENDING`. Son issue arrive par `payment.succeeded` ou\n`payment.failed`, et se lit aussi par `GET /payments/{paymentId}`.\nRôle `SERVICE` (stud).\n",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentCreate"
+              },
+              "examples": {
+                "cotisation": {
+                  "summary": "Cotisation annuelle en ligne (depuis STUD)",
+                  "value": {
+                    "purpose": "MEMBERSHIP",
+                    "method": "ONLINE",
+                    "amountCents": 1100,
+                    "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                    "reference": {
+                      "kind": "MEMBERSHIP",
+                      "id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+                    },
+                    "description": "Cotisation CNAMUS 2026-2027",
+                    "returnUrl": "https://cnamus.studrp.example/adhesion"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Paiement créé, en attente.",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "examples": {
+                  "cotisation": {
+                    "value": {
+                      "paymentId": "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c",
+                      "purpose": "MEMBERSHIP",
+                      "method": "ONLINE",
+                      "status": "PENDING",
+                      "amountCents": 1100,
+                      "split": {
+                        "commissionRate": 0.045,
+                        "associationAmountCents": 1051,
+                        "platformAmountCents": 49
+                      },
+                      "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                      "reference": {
+                        "kind": "MEMBERSHIP",
+                        "id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+                      },
+                      "checkoutUrl": "https://checkout.sumup.example/pay/def456",
+                      "createdAt": "2026-09-15T08:28:00Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        }
+      }
+    },
+    "/v1/associations/{association}/payments/{paymentId}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Association"
+        },
+        {
+          "$ref": "#/components/parameters/PaymentId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Paiements"
+        ],
+        "operationId": "getPayment",
+        "summary": "Lire un paiement",
+        "description": "STUD relit le paiement au retour de la page SumUp (statut relu chez SumUp tant qu'il est `PENDING`).",
+        "responses": {
+          "200": {
+            "description": "Le paiement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "example": {
+                  "paymentId": "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c",
+                  "purpose": "MEMBERSHIP",
+                  "method": "ONLINE",
+                  "status": "SUCCEEDED",
+                  "amountCents": 1100,
+                  "split": {
+                    "commissionRate": 0.045,
+                    "associationAmountCents": 1051,
+                    "platformAmountCents": 49
+                  },
+                  "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                  "reference": {
+                    "kind": "MEMBERSHIP",
+                    "id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+                  },
+                  "providerTransactionId": "TX-SUMUP-8841",
+                  "createdAt": "2026-11-21T21:15:00Z",
+                  "completedAt": "2026-11-21T21:15:20Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/associations/{association}/payments/{paymentId}/refunds": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Association"
+        },
+        {
+          "$ref": "#/components/parameters/PaymentId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Paiements"
+        ],
+        "operationId": "refundPayment",
+        "summary": "Rembourser un paiement",
+        "description": "Remboursement total via SumUp. Émet `payment.refunded`. Rôle `SERVICE` ou `STUDRP_ADMIN`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              },
+              "example": {
+                "reason": "Cotisation payée en double"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Remboursement effectué.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "example": {
+                  "paymentId": "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c",
+                  "purpose": "MEMBERSHIP",
+                  "method": "ONLINE",
+                  "status": "REFUNDED",
+                  "amountCents": 1100,
+                  "split": {
+                    "commissionRate": 0.045,
+                    "associationAmountCents": 1051,
+                    "platformAmountCents": 49
+                  },
+                  "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                  "reference": {
+                    "kind": "MEMBERSHIP",
+                    "id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+                  },
+                  "providerTransactionId": "TX-SUMUP-8841",
+                  "createdAt": "2026-11-21T21:15:00Z",
+                  "completedAt": "2026-11-21T21:15:20Z",
+                  "refundedAt": "2026-11-21T21:20:00Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/providers/sumup/notifications": {
+      "post": {
+        "tags": [
+          "Fournisseur"
+        ],
+        "operationId": "receiveSumupNotification",
+        "summary": "Notification de SumUp",
+        "description": "URL donnée à SumUp pour être prévenu d'un changement de statut de checkout.\nFormat exact à confirmer dans la documentation SumUp par l'équipe MONEY.\n**MONEY ne fait jamais confiance au corps reçu** : il relit le statut du checkout\ndans l'API SumUp avant de publier `payment.succeeded` ou `payment.failed`.\nSeule route publique de MONEY ; la gateway la laisse passer sans jeton.\n",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Corps défini par SumUp (champs nommés par SumUp, hors conventions STUD'RP).",
+                "additionalProperties": true
+              },
+              "example": {
+                "id": "chk_sumup_def456",
+                "event_type": "CHECKOUT_STATUS_CHANGED"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Notification prise en compte.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAck"
+                },
+                "example": {
+                  "received": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhooks/events": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "operationId": "receiveMoneyEvent",
+        "summary": "Recevoir un événement",
+        "description": "Reçoit `association.*` (taux de commission mis à jour, association suspendue).",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/EventIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/EventTypeHeader"
+          },
+          {
+            "$ref": "#/components/parameters/SignatureHeader"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/IncomingEvent"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/EventAccepted"
+          },
+          "401": {
+            "$ref": "#/components/responses/InvalidSignature"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "openIdConnect",
+        "openIdConnectUrl": "https://api.studrp.example/auth/realms/studrp/.well-known/openid-configuration",
+        "description": "Jeton d'accès émis par **Keycloak** (realm `studrp`, dépôt `STUD-RP/keycloak-auth`),\nsigné en RS256, `aud: gateway`, valable 1 h. Envoyé dans `Authorization: Bearer <jeton>`.\nLes fronts l'obtiennent par le flux Authorization Code + PKCE.\nEn développement : `http://localhost:8081/auth/realms/studrp/.well-known/openid-configuration`.\n\nLes services ne vérifient pas ce jeton : la gateway le fait et transmet\nl'identité dans les en-têtes `X-User-Id`, `X-User-Roles` et `X-Association`.\n"
+      },
+      "serviceToken": {
+        "type": "oauth2",
+        "description": "Jeton Keycloak d'un **service** (rôle `SERVICE`), obtenu en `client_credentials` avec\nle client confidentiel du service (`stud-service`, `back-service`, `rms-service`,\n`admin-service`, `money-service`). Envoyé dans `Authorization: Bearer <jeton>`.\nObligatoire pour les routes `/v1/internal/*` et pour publier un événement.\n",
+        "flows": {
+          "clientCredentials": {
+            "tokenUrl": "https://api.studrp.example/auth/realms/studrp/protocol/openid-connect/token",
+            "scopes": {}
+          }
+        }
+      }
+    },
+    "parameters": {
+      "PaymentId": {
+        "name": "paymentId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Uuid"
+        }
+      },
+      "Association": {
+        "name": "association",
+        "in": "path",
+        "required": true,
+        "description": "Slug de l'association, clé structurante de toutes les données.",
+        "schema": {
+          "$ref": "#/components/schemas/AssociationSlug"
+        },
+        "example": "cnamus"
+      },
+      "From": {
+        "name": "from",
+        "in": "query",
+        "required": false,
+        "description": "Début de période (inclus), ISO 8601.",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "To": {
+        "name": "to",
+        "in": "query",
+        "required": false,
+        "description": "Fin de période (exclue), ISO 8601.",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "Page": {
+        "name": "page",
+        "in": "query",
+        "required": false,
+        "description": "Numéro de page, à partir de 1.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        }
+      },
+      "PageSize": {
+        "name": "pageSize",
+        "in": "query",
+        "required": false,
+        "description": "Nombre d'éléments par page (100 maximum).",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "UUID choisi par l'appelant. Un même appel rejoué avec la même clé renvoie\nla même réponse et ne crée rien de plus. Obligatoire sur les ventes et paiements.\n",
+        "schema": {
+          "$ref": "#/components/schemas/Uuid"
+        }
+      },
+      "EventIdHeader": {
+        "name": "X-StudRP-Event-Id",
+        "in": "header",
+        "required": true,
+        "description": "Identifiant unique de l'événement (identique à `id` dans le corps).",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "EventTypeHeader": {
+        "name": "X-StudRP-Event-Type",
+        "in": "header",
+        "required": true,
+        "description": "Type de l'événement (identique à `type` dans le corps).",
+        "schema": {
+          "$ref": "#/components/schemas/EventType"
+        }
+      },
+      "SignatureHeader": {
+        "name": "X-StudRP-Signature",
+        "in": "header",
+        "required": true,
+        "description": "`sha256=` suivi du HMAC-SHA256 (hexadécimal) du corps brut de la requête,\ncalculé avec le secret webhook de l'abonné. À vérifier avant tout traitement.\n",
+        "schema": {
+          "type": "string",
+          "pattern": "^sha256=[0-9a-f]{64}$"
+        },
+        "example": "sha256=5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592"
+      }
+    },
+    "schemas": {
+      "PaymentCreate": {
+        "type": "object",
+        "required": [
+          "purpose",
+          "method",
+          "amountCents",
+          "reference"
+        ],
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PaymentPurpose"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "ONLINE"
+            ]
+          },
+          "amountCents": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "studentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/PaymentReference"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Libellé affiché sur la page de paiement SumUp."
+          },
+          "returnUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Obligatoire pour ONLINE, page où revenir après paiement."
+          }
+        }
+      },
+      "Payment": {
+        "type": "object",
+        "required": [
+          "paymentId",
+          "purpose",
+          "method",
+          "status",
+          "amountCents",
+          "split",
+          "reference",
+          "createdAt"
+        ],
+        "properties": {
+          "paymentId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/PaymentPurpose"
+          },
+          "method": {
+            "$ref": "#/components/schemas/PaymentMethod"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PaymentStatus"
+          },
+          "amountCents": {
+            "$ref": "#/components/schemas/Cents"
+          },
+          "split": {
+            "$ref": "#/components/schemas/Split"
+          },
+          "studentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/PaymentReference"
+          },
+          "checkoutUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Page de paiement SumUp (ONLINE)."
+          },
+          "providerTransactionId": {
+            "type": "string",
+            "description": "Identifiant de la transaction chez SumUp."
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "refundedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "PaymentPage": {
+        "type": "object",
+        "required": [
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Payment"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "UP",
+              "DOWN"
+            ]
+          },
+          "service": {
+            "type": "string",
+            "example": "back"
+          },
+          "version": {
+            "type": "string",
+            "example": "1.0.0"
+          }
+        }
+      },
+      "AssociationSlug": {
+        "type": "string",
+        "description": "Slug de l'association (minuscules, chiffres, tirets), fixé par STUD'RP ADMIN.",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+        "maxLength": 40,
+        "examples": [
+          "cnamus",
+          "adecaweb"
+        ]
+      },
+      "PaymentStatus": {
+        "type": "string",
+        "enum": [
+          "PENDING",
+          "SUCCEEDED",
+          "FAILED",
+          "REFUNDED"
+        ]
+      },
+      "PaymentPurpose": {
+        "type": "string",
+        "description": "- `SALE` : vente en caisse.\n- `MEMBERSHIP` : cotisation annuelle.\n- `TOP_UP` : rechargement du compte adhérent.\n",
+        "enum": [
+          "SALE",
+          "MEMBERSHIP",
+          "TOP_UP"
+        ]
+      },
+      "Uuid": {
+        "type": "string",
+        "format": "uuid",
+        "example": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c"
+      },
+      "Problem": {
+        "type": "object",
+        "description": "Erreur au format RFC 9457 (Problem Details), identique pour tous les services.",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "URL identifiant le type d'erreur (page de doc)."
+          },
+          "title": {
+            "type": "string",
+            "description": "Résumé lisible, stable pour un même type."
+          },
+          "status": {
+            "type": "integer",
+            "description": "Code HTTP."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explication propre à cette occurrence."
+          },
+          "instance": {
+            "type": "string",
+            "description": "Chemin de la requête en erreur."
+          },
+          "requestId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "errors": {
+            "type": "array",
+            "description": "Détail champ par champ (erreurs de validation).",
+            "items": {
+              "type": "object",
+              "required": [
+                "field",
+                "message"
+              ],
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "WebhookAck": {
+        "type": "object",
+        "description": "Accusé de réception d'un événement par un service abonné.",
+        "required": [
+          "received"
+        ],
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "example": true
+          },
+          "duplicate": {
+            "type": "boolean",
+            "description": "Vrai si cet `id` d'événement avait déjà été traité (rien n'est refait).",
+            "example": false
+          }
+        }
+      },
+      "EventType": {
+        "type": "string",
+        "enum": [
+          "association.created",
+          "association.updated",
+          "student.created",
+          "student.updated",
+          "student.anonymized",
+          "membership.paid",
+          "catalog.item.created",
+          "catalog.item.updated",
+          "event.created",
+          "event.updated",
+          "event.closed",
+          "sale.recorded",
+          "sale.cancelled",
+          "payment.succeeded",
+          "payment.failed",
+          "payment.refunded",
+          "accounting.entry.created",
+          "ticket.updated"
+        ]
+      },
+      "ServiceName": {
+        "type": "string",
+        "description": "Service émetteur.",
+        "enum": [
+          "stud",
+          "back",
+          "rms",
+          "admin",
+          "money"
+        ]
+      },
+      "EventEnvelope": {
+        "type": "object",
+        "description": "Enveloppe commune à tous les événements. Seul `data` change selon `type`.",
+        "required": [
+          "id",
+          "type",
+          "version",
+          "source",
+          "association",
+          "occurredAt",
+          "data"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant unique, généré par l'émetteur. Sert à ignorer les doublons."
+          },
+          "type": {
+            "$ref": "#/components/schemas/EventType"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Version du schéma de `data`. Augmente en cas de changement incompatible."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ServiceName"
+          },
+          "association": {
+            "$ref": "#/components/schemas/AssociationSlug"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Moment du fait métier (pas de la livraison)."
+          },
+          "correlationId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "X-Request-Id de la requête qui a provoqué le fait."
+          },
+          "data": {
+            "type": "object",
+            "description": "Données propres au type (voir les schémas `*Data`)."
+          }
+        }
+      },
+      "PaymentReference": {
+        "type": "object",
+        "description": "Objet métier réglé par le paiement.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "SALE",
+              "MEMBERSHIP",
+              "TOP_UP"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "PaymentMethod": {
+        "type": "string",
+        "description": "- `ACCOUNT` : débit du compte adhérent (STUD).\n- `CASH` : espèces encaissées par le caissier.\n- `CARD_TERMINAL` : carte bancaire sur le TPE SumUp (via MONEY).\n- `ONLINE` : paiement en ligne SumUp (via MONEY).\n",
+        "enum": [
+          "ACCOUNT",
+          "CASH",
+          "CARD_TERMINAL",
+          "ONLINE"
+        ]
+      },
+      "Cents": {
+        "type": "integer",
+        "description": "Montant en centimes d'euro. 150 = 1,50 €.",
+        "example": 150
+      },
+      "Rate": {
+        "type": "number",
+        "description": "Taux entre 0 et 1. 0.045 = 4,5 %.",
+        "minimum": 0,
+        "maximum": 1,
+        "example": 0.045
+      },
+      "Split": {
+        "type": "object",
+        "description": "Partage d'une transaction : la part de l'association et la commission STUD'RP.\n`associationAmountCents + platformAmountCents = amountCents` (arrondi au profit de l'association).\n",
+        "required": [
+          "commissionRate",
+          "associationAmountCents",
+          "platformAmountCents"
+        ],
+        "properties": {
+          "commissionRate": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "associationAmountCents": {
+            "$ref": "#/components/schemas/Cents"
+          },
+          "platformAmountCents": {
+            "$ref": "#/components/schemas/Cents"
+          }
+        },
+        "example": {
+          "commissionRate": 0.045,
+          "associationAmountCents": 1051,
+          "platformAmountCents": 49
+        }
+      },
+      "Pagination": {
+        "type": "object",
+        "required": [
+          "page",
+          "pageSize",
+          "totalItems",
+          "totalPages"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "example": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "example": 20
+          },
+          "totalItems": {
+            "type": "integer",
+            "example": 42
+          },
+          "totalPages": {
+            "type": "integer",
+            "example": 3
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Jeton absent, invalide ou expiré.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/unauthorized",
+              "title": "Authentification requise",
+              "status": 401,
+              "detail": "Le jeton a expiré, reconnectez-vous.",
+              "requestId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Authentifié, mais sans le droit d'accéder à cette ressource (autre association, rôle insuffisant).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/forbidden",
+              "title": "Accès refusé",
+              "status": 403,
+              "detail": "Ce jeton CNAMUS ne donne pas accès aux données de l'association adecaweb.",
+              "requestId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Conflit avec l'état actuel (doublon, clé d'idempotence réutilisée avec un autre corps).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/conflict",
+              "title": "Conflit",
+              "status": 409,
+              "detail": "Un étudiant avec l'email lea.martin@cnam.example existe déjà.",
+              "requestId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77"
+            }
+          }
+        }
+      },
+      "Unprocessable": {
+        "description": "Requête bien formée mais refusée par une règle métier.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/validation",
+              "title": "Données invalides",
+              "status": 422,
+              "detail": "Un ou plusieurs champs sont invalides.",
+              "requestId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77",
+              "errors": [
+                {
+                  "field": "lines[0].quantity",
+                  "message": "doit être supérieur ou égal à 1"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Ressource introuvable dans cette association.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/not-found",
+              "title": "Ressource introuvable",
+              "status": 404,
+              "detail": "Aucun étudiant 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c dans l'association cnamus.",
+              "requestId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77"
+            }
+          }
+        }
+      },
+      "EventAccepted": {
+        "description": "Événement reçu (ou déjà reçu). Répondre en moins de 5 s, traiter ensuite.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/WebhookAck"
+            },
+            "example": {
+              "received": true,
+              "duplicate": false
+            }
+          }
+        }
+      },
+      "InvalidSignature": {
+        "description": "Signature absente ou invalide. La gateway ne réessaie pas.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "https://docs.studrp.example/errors/invalid-signature",
+              "title": "Signature invalide",
+              "status": 401,
+              "detail": "X-StudRP-Signature ne correspond pas au corps reçu."
+            }
+          }
+        }
+      }
+    },
+    "headers": {
+      "Location": {
+        "description": "URL de la ressource créée.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "requestBodies": {
+      "IncomingEvent": {
+        "required": true,
+        "description": "Un événement poussé par la gateway.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/EventEnvelope"
+            },
+            "examples": {
+              "saleRecorded": {
+                "summary": "Un café vendu au RMS, payé sur le compte adhérent",
+                "value": {
+                  "id": "0b6c2f0e-6a4b-4a43-9d3c-2a6f8f0c1d11",
+                  "type": "sale.recorded",
+                  "version": 1,
+                  "source": "rms",
+                  "association": "cnamus",
+                  "occurredAt": "2026-11-10T10:42:00Z",
+                  "correlationId": "b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77",
+                  "data": {
+                    "saleId": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+                    "eventId": "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f",
+                    "studentId": "3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c",
+                    "paymentMethod": "ACCOUNT",
+                    "accountTransactionId": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                    "paymentId": null,
+                    "totalCents": 50,
+                    "lines": [
+                      {
+                        "itemId": "7e6f5a4b-3c2d-4e1f-8a9b-0c1d2e3f4a5b",
+                        "label": "Café",
+                        "quantity": 1,
+                        "unitPriceCents": 50,
+                        "priceTier": "MEMBER",
+                        "vatRate": 0.2,
+                        "totalCents": 50
+                      }
+                    ],
+                    "soldAt": "2026-11-10T10:42:00Z"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

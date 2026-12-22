@@ -1,0 +1,22 @@
+services:
+  money:
+    build: .
+    ports:
+      # https://stud-money.tompr.fr (Cloudflare) -> host 49161 -> container 8080
+      - "49161:8080"
+    volumes:
+      # Non-sensitive settings: edit and restart, no rebuild needed.
+      - ./src/StudRp.Money.Api/config/money.conf:/app/config/money.conf:ro
+    # Sensitive settings: each secret file lands in /run/secrets/<target> and maps to Money:...
+    secrets:
+      - { source: gateway_secret, target: Money__GatewaySecret }
+      - { source: webhook_secret, target: Money__WebhookSecret }
+      - { source: keycloak_client_secret, target: Money__KeycloakClientSecret }
+      - { source: sumup_api_key, target: Money__SumUpApiKey }
+    restart: unless-stopped
+
+secrets:
+  gateway_secret: { file: ./secrets/gateway_secret.txt }
+  webhook_secret: { file: ./secrets/webhook_secret.txt }
+  keycloak_client_secret: { file: ./secrets/keycloak_client_secret.txt }
+  sumup_api_key: { file: ./secrets/sumup_api_key.txt }
